@@ -13,9 +13,11 @@ const NAV = [
 ] as const;
 
 export default function Sidebar({ onNavigate }: { onNavigate?: () => void }) {
-  const { workspace, setWorkspace, allProjects, workingOn, setWorkingOn } = useWorkspace();
+  const { workspace, setWorkspace, allProjects, workingOn, setWorkingOn, members } = useWorkspace();
   const { user } = useAuth();
-  const partnerConnected = allProjects.some((project) => project.members.some((member) => member !== user?.id));
+  // Partner = the other member of the organization (real registration data,
+  // never a hardcoded placeholder). Membership is separate from presence.
+  const partner = members.find((m) => m.id !== user?.id);
 
   return (
     <div className="flex h-full flex-col gap-8 p-6">
@@ -88,11 +90,17 @@ export default function Sidebar({ onNavigate }: { onNavigate?: () => void }) {
           </div>
           <div className="flex items-center gap-3">
             <span className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full border border-border text-xs font-medium text-muted-foreground">
-              P
+              {partner ? partner.initials : "P"}
             </span>
-            <div>
-              <p className="text-sm font-medium text-foreground">Partner</p>
-              <p className={`text-xs ${partnerConnected ? "text-forest" : "text-muted-foreground"}`}>{partnerConnected ? "Connected" : "Not connected"}</p>
+            <div className="min-w-0">
+              <p className="truncate text-sm font-medium text-foreground">{partner ? partner.name : "Partner"}</p>
+              {partner ? (
+                <p className="truncate text-xs text-muted-foreground" title={partner.email || undefined}>
+                  Organization member
+                </p>
+              ) : (
+                <p className="text-xs text-muted-foreground">Not connected</p>
+              )}
             </div>
           </div>
         </div>

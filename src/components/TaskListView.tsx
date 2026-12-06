@@ -2,7 +2,7 @@ import { useMemo, useState } from "react";
 import { Filter } from "lucide-react";
 import TaskDrawer from "./TaskDrawer";
 import { Avatar } from "./Avatar";
-import { CONFIG, formatDate, type Item, type ItemStatus, type PhaseData, type PhaseKey, type Project, useWorkspace } from "./WorkspaceStore";
+import { CONFIG, formatDate, type Item, type PhaseKey, type Project } from "./WorkspaceStore";
 
 export default function TaskListView({
   project,
@@ -15,7 +15,6 @@ export default function TaskListView({
   openDrawerId: string | null;
   setOpenDrawerId: (id: string | null) => void;
 }) {
-  const { updateTask } = useWorkspace();
   const cfg = CONFIG[phase];
   const statuses = cfg.statuses;
   const items = project.phases[phase].items;
@@ -138,6 +137,7 @@ export default function TaskListView({
       {openDrawerId && project.phases[phase].items.some((i) => i.id === openDrawerId) && (
         <TaskDrawer
           item={project.phases[phase].items.find((i) => i.id === openDrawerId)!}
+          projectId={project.id}
           onClose={() => setOpenDrawerId(null)}
           statuses={statuses}
         />

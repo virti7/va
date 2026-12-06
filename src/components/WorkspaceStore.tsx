@@ -22,6 +22,17 @@ export type DeployStatus = "Not started" | "Staging" | "Live";
 export type TaskAssignee = "You" | "Partner" | null;
 export type TaskPriority = "low" | "medium" | "high";
 
+export interface Member {
+  id: string;
+  name: string;
+  email: string;
+  role: string;
+  initials: string;
+}
+
+export const initialsOf = (name: string) =>
+  name.split(/\s+/).filter(Boolean).slice(0, 2).map((p) => p[0]).join("").toUpperCase() || "?";
+
 export const PROJECT_TABS = ["overview", "progress", "document", "details"] as const;
 export type ProjectTab = (typeof PROJECT_TABS)[number];
 
@@ -174,6 +185,7 @@ export interface Item {
   assignee: TaskAssignee;
   dueDate?: string;
   priority?: TaskPriority;
+  sortPosition?: number;
   subtasks?: Subtask[];
   attachments?: Attachment[];
   comments?: Comment[];
@@ -234,6 +246,7 @@ export interface Thread {
 
 export interface PhaseData {
   state: PhaseState;
+  phaseRowId: string | null;
   items: Item[];
   entries: Entry[];
   attachments: Attachment[];
@@ -302,6 +315,16 @@ export interface NewProjectInput {
   goLive: string;
 }
 
+export interface TaskUpdate {
+  title?: string;
+  description?: string | null;
+  status?: ItemStatus;
+  assigneeId?: string | null;
+  dueDate?: string | null;
+  priority?: TaskPriority | null;
+  sortPosition?: number;
+}
+
 export interface Store {
   workspace: Workspace;
   setWorkspace: (w: Workspace) => void;
@@ -310,19 +333,13 @@ export interface Store {
   organizations: { id: string; name: string; slug: string }[];
   currentOrganization: { id: string; name: string; slug: string } | null;
   memberRole: string | null;
+  members: Member[];
   lastError: string | null;
   addProject: (input: NewProjectInput) => Promise<string | null>;
   update: (id: string, fn: (p: Project) => Project) => void;
-  updateTask: (taskId: string, updates: Partial<{
-    status: ItemStatus;
-    assignee: TaskAssignee;
-    title: string;
-    priority: TaskPriority;
-    dueDate: string;
-    sort_position: number;
-  }>) => Promise<void>;
+  updateTask: (projectId: string, taskId: string, updates: TaskUpdate) => Promise<void>;
   createTask: (projectId: string, phase: PhaseKey, title: string, assigneeId?: string | null) => Promise<void>;
-  moveTask: (taskId: string, assignee: TaskAssignee, sortPosition: number) => Promise<void>;
+  deleteTask: (projectId: string, taskId: string) => Promise<void>;
   workingOn: string;
   setWorkingOn: (id: string) => void;
   newProjectOpen: boolean;
@@ -342,17 +359,29 @@ function errorMessage(err: unknown, fallback: string): string {
 const WorkspaceContext = createContext<Store | null>(null);
 
 export function WorkspaceProvider({ children }: { children: ReactNode }) {
-  const { user, organization, memberRole: authMemberRole, isAuthenticated, isLoading: authLoading } = useAuth();
+  const { user, isLoading: authLoading } = useAuth();
   const [workspace, setWorkspace] = useState<Workspace>("client");
   const [projects, setProjects] = useState<Project[]>([]);
   const [organizations, setOrganizations] = useState<{ id: string; name: string; slug: string }[]>([]);
   const [currentOrganization, setCurrentOrganization] = useState<{ id: string; name: string; slug: string } | null>(null);
   const [memberRoleLocal, setMemberRoleLocal] = useState<string | null>(null);
+  const [members, setMembers] = useState<Member[]>([]);
   const [workingOn, setWorkingOn] = useState("");
   const [newProjectOpen, setNewProjectOpen] = useState(false);
   const [isLoading, setIsLoading] = useState(authLoading);
   const [lastError, setLastError] = useState<string | null>(null);
   const channelsRef = useRef<Map<string, any>>(new Map());
+  // Refs keep async mutations on the latest state and let us wait for a task
+  // that is still being inserted before acting on it.
+  const projectsRef = useRef<Project[]>([]);
+  const pendingCreatesRef = useRef<Map<string, Promise<void>>>(new Map());
+  const loadedOrgRef = useRef<string | null>(null);
+
+  // Keep the latest project list available to async mutations without reading
+  // state from a stale closure.
+  useEffect(() => {
+    projectsRef.current = projects;
+  }, [projects]);
 
   const loadOrganizations = useCallback(async () => {
     if (!user) return;
@@ -387,12 +416,15 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
       setLastError(errorMessage(err, "Failed to load organizations"));
       setIsLoading(false);
     }
-  }, [user?.id]);
+  }, [user]);
 
-  const loadProjects = useCallback(async () => {
+  const loadProjects = useCallback(async (silent = false) => {
     if (!currentOrganization) { setProjects([]); return; }
-    setIsLoading(true);
-    setLastError(null);
+    // Only show a loading screen on the first load for this organization.
+    // Realtime refreshes stay silent so the list never blanks or jumps.
+    const showLoading = !silent && loadedOrgRef.current !== currentOrganization.id;
+    if (showLoading) setIsLoading(true);
+    if (!silent) setLastError(null);
     try {
       const { data: projsRaw, error } = await getSupabase()!
         .from("projects")
@@ -415,13 +447,78 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
 
       if (projs) {
         const mapped = projs.map((p: any) => mapDbProjectToProject(p));
+
+        // Preserve optimistic tasks whose INSERT is still in flight. A silent
+        // realtime reload can land between "task shown" and "task committed";
+        // without this merge the row would briefly vanish from the list.
+        if (pendingCreatesRef.current.size > 0) {
+          const previous = new Map(projectsRef.current.map((p) => [p.id, p]));
+          for (const project of mapped) {
+            const before = previous.get(project.id);
+            if (!before) continue;
+            for (const ph of PHASES) {
+              const existing = new Set(project.phases[ph.key].items.map((i) => i.id));
+              const inflight = before.phases[ph.key].items.filter(
+                (i) => pendingCreatesRef.current.has(i.id) && !existing.has(i.id),
+              );
+              if (inflight.length) project.phases[ph.key].items.push(...inflight);
+            }
+          }
+        }
+
         setProjects(mapped);
+        loadedOrgRef.current = currentOrganization.id;
       }
     } catch (err) {
       console.error("loadProjects failed", err);
-      setLastError(errorMessage(err, "Failed to load projects"));
+      if (!silent) setLastError(errorMessage(err, "Failed to load projects"));
     } finally {
-      setIsLoading(false);
+      if (showLoading) setIsLoading(false);
+    }
+  }, [currentOrganization]);
+
+  // Directory of organization members (used for the assignee dropdown, the
+  // partner indicator in the sidebar and the member chips in the header).
+  const loadMembers = useCallback(async () => {
+    if (!currentOrganization) { setMembers([]); return; }
+    try {
+      // Prefer the security-definer RPC: it resolves members from
+      // organization_members + auth.users, so the partner is visible even if
+      // their profile row has a stale/null organization_id.
+      const { data: rpcRows, error: rpcError } = await (getSupabase()! as any).rpc("get_organization_members", {
+        p_organization_id: currentOrganization.id,
+      });
+      if (!rpcError && Array.isArray(rpcRows)) {
+        setMembers(
+          rpcRows.map((m: any) => {
+            const name = m.full_name || (m.email ? String(m.email).split("@")[0] : "") || `Member ${String(m.user_id).slice(0, 4)}`;
+            return { id: m.user_id, name, email: m.email ?? "", role: m.role, initials: initialsOf(name) };
+          }),
+        );
+        return;
+      }
+
+      // Fallback for databases where migration 007 has not been applied yet.
+      const { data: memberships, error } = await getSupabase()!
+        .from("organization_members")
+        .select("user_id, role")
+        .eq("organization_id", currentOrganization.id);
+      if (error) throw error;
+      const ids = (memberships ?? []).map((m: any) => m.user_id);
+      if (!ids.length) { setMembers([]); return; }
+      const { data: profiles, error: profilesError } = await getSupabase()!
+        .from("profiles")
+        .select("id, full_name, email")
+        .in("id", ids);
+      if (profilesError) throw profilesError;
+      const byId = new Map((profiles ?? []).map((p: any) => [p.id, p]));
+      setMembers((memberships ?? []).map((m: any) => {
+        const profile = byId.get(m.user_id) as any;
+        const name = profile?.full_name || profile?.email?.split("@")[0] || `Member ${m.user_id.slice(0, 4)}`;
+        return { id: m.user_id, name, email: profile?.email ?? "", role: m.role, initials: initialsOf(name) };
+      }));
+    } catch (err) {
+      console.error("loadMembers failed", err);
     }
   }, [currentOrganization]);
 
@@ -442,9 +539,17 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
       const phaseRow = phaseRows.find((x: any) => x.phase_key === ph.key);
       const phaseItems: Item[] = tasks
         .filter((t: any) => t.phase_id === phaseRow?.id)
+        // Deterministic ordering: sort_position first, then creation time and
+        // permanent task_id, so serial numbers are stable across reloads.
+        .sort((a: any, b: any) =>
+          (a.sort_position ?? 0) - (b.sort_position ?? 0) ||
+          String(a.created_at ?? "").localeCompare(String(b.created_at ?? "")) ||
+          String(a.task_id ?? "").localeCompare(String(b.task_id ?? "")),
+        )
         .map((t: any) => mapDbTaskToItem(t));
       phases[ph.key] = {
         state: (phaseRow?.state ?? "pending") as PhaseState,
+        phaseRowId: phaseRow?.id ?? null,
         items: phaseItems,
         entries: (p.updates || [])
           .filter((u: any) => u.phase_id === phaseRow?.id)
@@ -523,6 +628,7 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
       assigneeId: t.assignee_id,
       dueDate: t.deadline,
       priority: (t.priority ?? undefined) as TaskPriority | undefined,
+      sortPosition: t.sort_position ?? 0,
       subtasks: (t.subtasks || []).map((s: any) => ({
         id: s.id,
         text: s.text,
@@ -534,22 +640,33 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
     };
   }, [user]);
 
+  // Realtime: coalesce bursts of events into a single debounced reload so a
+  // partner's change appears quickly without thrashing the list while the
+  // other partner is typing or creating tasks.
+  const reloadTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const scheduleReload = useCallback(() => {
+    if (reloadTimerRef.current) clearTimeout(reloadTimerRef.current);
+    reloadTimerRef.current = setTimeout(() => { void loadProjects(true); }, 350);
+  }, [loadProjects]);
+
   const subscribeToChanges = useCallback(() => {
     if (!currentOrganization) return;
     const channel = getSupabase()!.channel(`org-${currentOrganization.id}`);
     channel
-      .on("postgres_changes", { event: "*", schema: "public", table: "tasks" }, () => {
-        loadProjects();
+      .on("postgres_changes", { event: "*", schema: "public", table: "tasks" }, scheduleReload)
+      .on("postgres_changes", { event: "*", schema: "public", table: "projects" }, scheduleReload)
+      .on("postgres_changes", { event: "*", schema: "public", table: "updates" }, scheduleReload)
+      .on("postgres_changes", { event: "*", schema: "public", table: "project_members" }, scheduleReload)
+      .on("postgres_changes", { event: "*", schema: "public", table: "organization_members" }, () => {
+        void loadMembers();
+        scheduleReload();
       })
-      .on("postgres_changes", { event: "*", schema: "public", table: "projects" }, () => {
-        loadProjects();
-      })
-      .on("postgres_changes", { event: "*", schema: "public", table: "updates" }, () => {
-        loadProjects();
+      .on("postgres_changes", { event: "*", schema: "public", table: "profiles" }, () => {
+        void loadMembers();
       })
       .subscribe();
     channelsRef.current.set(currentOrganization.id, channel);
-  }, [currentOrganization, loadProjects]);
+  }, [currentOrganization, scheduleReload, loadMembers]);
 
   useEffect(() => {
     if (authLoading) return;
@@ -568,6 +685,7 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
   useEffect(() => {
     if (authLoading || !currentOrganization) return;
     void loadProjects();
+    void loadMembers();
     subscribeToChanges();
     return () => {
       for (const ch of channelsRef.current.values()) {
@@ -575,7 +693,7 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
       }
       channelsRef.current.clear();
     };
-  }, [authLoading, currentOrganization, loadProjects, subscribeToChanges]);
+  }, [authLoading, currentOrganization, loadProjects, loadMembers, subscribeToChanges]);
 
   const addProject = useCallback(async (input: NewProjectInput): Promise<string | null> => {
     if (!user || !currentOrganization) return null;
@@ -651,54 +769,203 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
     }).eq("id", id);
   }, [projects]);
 
-  const updateTask = useCallback(async (taskId: string, updates: Partial<{
-    status: ItemStatus;
-    assignee: TaskAssignee;
-    title: string;
-    priority: TaskPriority;
-    dueDate: string;
-    sort_position: number;
-  }>) => {
-    const dbUpdates: any = {};
-    if (updates.status !== undefined) dbUpdates.status = updates.status;
-    if (updates.title !== undefined) dbUpdates.title = updates.title;
-    if (updates.priority !== undefined) dbUpdates.priority = updates.priority;
-    if (updates.dueDate !== undefined) dbUpdates.deadline = updates.dueDate || null;
-    if (updates.sort_position !== undefined) dbUpdates.sort_position = updates.sort_position;
-    if (updates.assignee !== undefined) {
-      dbUpdates.assignee_id = updates.assignee === "You" ? (user?.id ?? null) : null;
-    }
-    dbUpdates.updated_at = new Date().toISOString();
+  // ---------------------------------------------------------------------------
+  // Optimistic task mutations — the UI updates immediately and is rolled back
+  // if Supabase rejects the operation. Real member UUIDs are used everywhere;
+  // "You"/"Partner" is display-only.
+  // ---------------------------------------------------------------------------
+  const patchTaskLocal = useCallback((projectId: string, taskId: string, patch: Partial<Item>) => {
+    setProjects((prev) => prev.map((p) => {
+      if (p.id !== projectId) return p;
+      const phases = { ...p.phases };
+      for (const ph of PHASES) {
+        const data = phases[ph.key];
+        if (!data.items.some((i) => i.id === taskId)) continue;
+        phases[ph.key] = { ...data, items: data.items.map((i) => (i.id === taskId ? { ...i, ...patch } : i)) };
+        break;
+      }
+      return { ...p, phases };
+    }));
+  }, []);
 
-    const { error } = await (getSupabase()! as any).from("tasks").update(dbUpdates).eq("id", taskId);
-    if (error) {
-      setLastError(error.message || "Failed to update task");
-      throw error;
+  const patchPhaseItemsLocal = useCallback((projectId: string, phase: PhaseKey, fn: (items: Item[]) => Item[]) => {
+    setProjects((prev) => prev.map((p) => {
+      if (p.id !== projectId) return p;
+      const data = p.phases[phase];
+      return { ...p, phases: { ...p.phases, [phase]: { ...data, items: fn(data.items) } } };
+    }));
+  }, []);
+
+  const removeTaskLocal = useCallback((projectId: string, taskId: string) => {
+    setProjects((prev) => prev.map((p) => {
+      if (p.id !== projectId) return p;
+      const phases = { ...p.phases };
+      for (const ph of PHASES) {
+        const data = phases[ph.key];
+        if (!data.items.some((i) => i.id === taskId)) continue;
+        phases[ph.key] = { ...data, items: data.items.filter((i) => i.id !== taskId) };
+        break;
+      }
+      return { ...p, phases };
+    }));
+  }, []);
+
+  const updateTask = useCallback(async (projectId: string, taskId: string, updates: TaskUpdate) => {
+    // If the task is still being inserted, wait for its real row first.
+    const pending = pendingCreatesRef.current.get(taskId);
+    if (pending) await pending;
+
+    const current = projectsRef.current.find((p) => p.id === projectId);
+    const item = current?.phases ? Object.values(current.phases).flatMap((d) => d.items).find((i) => i.id === taskId) : undefined;
+    if (!item) throw new Error("Task not found. Reload the page and try again.");
+
+    const patch: Partial<Item> = {};
+    if (updates.title !== undefined) patch.text = updates.title;
+    if (updates.description !== undefined) patch.description = updates.description ?? undefined;
+    if (updates.status !== undefined) patch.status = updates.status;
+    if (updates.assigneeId !== undefined) {
+      patch.assigneeId = updates.assigneeId;
+      patch.assignee = updates.assigneeId == null ? null : updates.assigneeId === user?.id ? "You" : "Partner";
     }
-  }, [user]);
+    if (updates.dueDate !== undefined) patch.dueDate = updates.dueDate ?? undefined;
+    if (updates.priority !== undefined) patch.priority = updates.priority ?? undefined;
+    if (updates.sortPosition !== undefined) patch.sortPosition = updates.sortPosition;
+
+    // Snapshot of the changed fields for rollback
+    const rollback: Partial<Item> = {};
+    for (const key of Object.keys(patch) as (keyof Item)[]) {
+      (rollback as any)[key] = item[key];
+    }
+
+    patchTaskLocal(projectId, taskId, patch);
+
+    const dbUpdates: any = { updated_at: new Date().toISOString() };
+    if (updates.title !== undefined) dbUpdates.title = updates.title;
+    if (updates.description !== undefined) dbUpdates.description = updates.description || null;
+    if (updates.status !== undefined) dbUpdates.status = updates.status;
+    if (updates.assigneeId !== undefined) dbUpdates.assignee_id = updates.assigneeId;
+    if (updates.dueDate !== undefined) dbUpdates.deadline = updates.dueDate || null;
+    if (updates.priority !== undefined) dbUpdates.priority = updates.priority || null;
+    if (updates.sortPosition !== undefined) dbUpdates.sort_position = updates.sortPosition;
+
+    // `.select()` is important: an UPDATE blocked by RLS returns zero rows
+    // without an error, which previously made the UI look successful while the
+    // value silently reverted after the next refresh.
+    const { data, error } = await (getSupabase()! as any)
+      .from("tasks")
+      .update(dbUpdates)
+      .eq("id", taskId)
+      .select("id")
+      .maybeSingle();
+
+    if (error || !data) {
+      patchTaskLocal(projectId, taskId, rollback);
+      const failure =
+        error ??
+        Object.assign(new Error("The task was not updated. It may have been removed, or you may not have access to this project."), {
+          code: "PGRST116",
+          details: "The database returned no updated row. Check project_members and the tasks RLS policies.",
+          hint: "Run supabase/migrations/007_fix_partner_tasks.sql.",
+        });
+      console.error("updateTask failed", failure);
+      throw failure;
+    }
+  }, [patchTaskLocal, user]);
 
   const createTask = useCallback(async (projectId: string, phase: PhaseKey, title: string, assigneeId: string | null = null) => {
     if (!user) throw new Error("You must be signed in to add a task.");
-    const project = projects.find((p) => p.id === projectId);
-    if (!project) throw new Error("Project not found.");
-    const { data: phaseRow, error: phaseError } = await (getSupabase()! as any).from("project_phases").select("id").eq("project_id", projectId).eq("phase_key", phase).single();
-    if (phaseError || !phaseRow) throw phaseError ?? new Error("Project phase not found.");
-    const { error } = await (getSupabase()! as any).from("tasks").insert({ project_id: projectId, phase_id: phaseRow.id, task_id: nextTaskId(phase, project.phases[phase].items), title: title.trim(), status: "pending", assignee_id: assigneeId, sort_position: project.phases[phase].items.length, created_by: user.id });
-    if (error) { setLastError(error.message || "Failed to create task"); throw error; }
-    await loadProjects();
-  }, [user, projects, loadProjects]);
+    const trimmed = title.trim();
+    if (!trimmed) throw new Error("Task title is empty.");
+    const project = projectsRef.current.find((p) => p.id === projectId);
+    if (!project) throw new Error("Project not found. Reload the page and try again.");
+    const data = project.phases[phase];
+    if (!data?.phaseRowId) throw new Error("Project phase not found. Reload the page and try again.");
 
-  const moveTask = useCallback(async (taskId: string, assignee: TaskAssignee, sortPosition: number) => {
-    const assigneeId = assignee === "You" ? (user?.id ?? null) : null;
-    const { error } = await (getSupabase()! as any)
+    // The client-generated UUID is also used as the database primary key, so
+    // the optimistic row keeps a stable id while the insert is in flight.
+    const taskUuid = uid();
+    const sortPosition = data.items.reduce((max, i) => Math.max(max, (i.sortPosition ?? 0) + 1), 0);
+    const optimistic: Item = {
+      id: taskUuid,
+      taskId: nextTaskId(phase, data.items),
+      text: trimmed,
+      status: "pending",
+      assignee: assigneeId == null ? null : assigneeId === user.id ? "You" : "Partner",
+      assigneeId,
+      sortPosition,
+      subtasks: [],
+      attachments: [],
+      comments: [],
+      activity: [],
+    };
+    patchPhaseItemsLocal(projectId, phase, (items) => [...items, optimistic]);
+
+    const insertPromise = (async () => {
+      try {
+        const { error } = await (getSupabase()! as any)
+          .from("tasks")
+          .insert({
+            id: taskUuid,
+            project_id: projectId,
+            phase_id: data.phaseRowId,
+            task_id: optimistic.taskId,
+            title: trimmed,
+            status: "pending",
+            assignee_id: assigneeId,
+            sort_position: sortPosition,
+            created_by: user.id,
+          })
+          .select("id")
+          .single();
+        if (error) throw error;
+      } catch (err) {
+        removeTaskLocal(projectId, taskUuid);
+        console.error("createTask failed", err);
+        throw err;
+      } finally {
+        pendingCreatesRef.current.delete(taskUuid);
+      }
+    })();
+
+    pendingCreatesRef.current.set(taskUuid, insertPromise);
+    return insertPromise;
+  }, [user, patchPhaseItemsLocal, removeTaskLocal]);
+
+  const deleteTask = useCallback(async (projectId: string, taskId: string) => {
+    const pending = pendingCreatesRef.current.get(taskId);
+    if (pending) await pending;
+
+    const current = projectsRef.current.find((p) => p.id === projectId);
+    if (!current) throw new Error("Project not found.");
+    const phaseKey = PHASES.find((ph) => current.phases[ph.key].items.some((i) => i.id === taskId))?.key;
+    if (!phaseKey) throw new Error("Task not found.");
+    const index = current.phases[phaseKey].items.findIndex((i) => i.id === taskId);
+    const snapshot = current.phases[phaseKey].items[index];
+
+    removeTaskLocal(projectId, taskId);
+    const { data, error } = await (getSupabase()! as any)
       .from("tasks")
-      .update({ assignee_id: assigneeId, sort_position: sortPosition, updated_at: new Date().toISOString() })
-      .eq("id", taskId);
-    if (error) {
-      setLastError(error.message || "Failed to move task");
-      throw error;
+      .delete()
+      .eq("id", taskId)
+      .select("id")
+      .maybeSingle();
+    if (error || !data) {
+      patchPhaseItemsLocal(projectId, phaseKey, (items) => {
+        const next = [...items];
+        next.splice(Math.min(index, next.length), 0, snapshot);
+        return next;
+      });
+      const failure =
+        error ??
+        Object.assign(new Error("The task was not deleted. You may not have access to this project."), {
+          code: "PGRST116",
+          details: "The database returned no deleted row. Check project_members and the tasks RLS policies.",
+          hint: "Run supabase/migrations/007_fix_partner_tasks.sql.",
+        });
+      console.error("deleteTask failed", failure);
+      throw failure;
     }
-  }, [user]);
+  }, [removeTaskLocal, patchPhaseItemsLocal]);
 
   const value = useMemo<Store>(
     () => ({
@@ -709,12 +976,13 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
       organizations,
       currentOrganization,
       memberRole: memberRoleLocal,
+      members,
       lastError,
       addProject,
       update,
       updateTask,
       createTask,
-      moveTask,
+      deleteTask,
       workingOn,
       setWorkingOn,
       newProjectOpen,
@@ -722,7 +990,7 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
       isLoading: isLoading || authLoading,
       refresh: loadProjects,
     }),
-    [workspace, projects, organizations, currentOrganization, memberRoleLocal, lastError, addProject, update, updateTask, createTask, moveTask, workingOn, newProjectOpen, isLoading, authLoading, loadProjects],
+    [workspace, projects, organizations, currentOrganization, memberRoleLocal, members, lastError, addProject, update, updateTask, createTask, deleteTask, workingOn, newProjectOpen, isLoading, authLoading, loadProjects],
   );
 
   return <WorkspaceContext.Provider value={value}>{children}</WorkspaceContext.Provider>;

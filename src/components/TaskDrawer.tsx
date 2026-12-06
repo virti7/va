@@ -3,15 +3,18 @@ import { X, Paperclip, Trash2 } from "lucide-react";
 import AddRow from "./AddRow";
 import { btnGhost } from "./Fields";
 import { toast } from "react-toastify";
-import { useWorkspace } from "./WorkspaceStore";
-import { getSupabase } from "../lib/supabase";
-import { ME, today, uid, formatDate, type Activity, type Item, type ItemStatus, type PhaseData, type TaskAssignee, type TaskPriority } from "./WorkspaceStore";
-
-const ASSIGNEE_OPTIONS: { label: string; value: string }[] = [
-  { label: "Unassigned", value: "" },
-  { label: "You", value: "You" },
-  { label: "Partner", value: "Partner" },
-];
+import {
+  ME,
+  formatDate,
+  today,
+  uid,
+  useWorkspace,
+  type Item,
+  type ItemStatus,
+  type TaskPriority,
+  type TaskUpdate,
+} from "./WorkspaceStore";
+import { useAuth } from "../lib/auth";
 
 const PRIORITY_OPTIONS: TaskPriority[] = ["low", "medium", "high"];
 
@@ -27,41 +30,28 @@ const PRIORITY_LABEL: Record<TaskPriority, string> = { low: "Low", medium: "Medi
 
 interface TaskDrawerProps {
   item: Item;
+  projectId: string;
   onClose: () => void;
   statuses: ItemStatus[];
 }
 
-export default function TaskDrawer({ item, onClose, statuses }: TaskDrawerProps) {
-  const { updateTask } = useWorkspace();
+export default function TaskDrawer({ item, projectId, onClose, statuses }: TaskDrawerProps) {
+  const { updateTask, deleteTask, members } = useWorkspace();
+  const { user } = useAuth();
   const [openSubtask, setOpenSubtask] = useState(false);
   const [openComment, setOpenComment] = useState(false);
   const [openAttachment, setOpenAttachment] = useState(false);
 
-  const setItemField = async (updates: Partial<{
-    status: ItemStatus;
-    assignee: TaskAssignee;
-    title: string;
-    priority: TaskPriority;
-    dueDate: string;
-    sort_position: number;
-  }>) => {
-    await updateTask(item.id, updates);
-  };
-
-  const log = (type: Activity["type"], text: string) => {
-    // Activity history is persisted via realtime reload; fire-and-forget log
-  };
-
   const setItem = async (fn: (it: Item) => Item) => {
     const next = fn(item);
-    const updates: any = {};
+    const updates: TaskUpdate = {};
     if (next.text !== item.text) updates.title = next.text;
     if (next.description !== item.description) updates.description = next.description;
     if (next.status !== item.status) updates.status = next.status;
-    if (next.assignee !== item.assignee) updates.assignee = next.assignee;
-    if (next.dueDate !== item.dueDate) updates.dueDate = next.dueDate;
-    if (next.priority !== item.priority) updates.priority = next.priority;
-    if (Object.keys(updates).length > 0) await updateTask(item.id, updates);
+    if (next.assigneeId !== item.assigneeId) updates.assigneeId = next.assigneeId ?? null;
+    if (next.dueDate !== item.dueDate) updates.dueDate = next.dueDate ?? null;
+    if (next.priority !== item.priority) updates.priority = next.priority ?? null;
+    if (Object.keys(updates).length > 0) await updateTask(projectId, item.id, updates);
   };
 
   const commitField = (key: "text" | "description" | "dueDate" | "priority") => (e: React.FocusEvent<HTMLInputElement | HTMLTextAreaElement>) => {
@@ -74,17 +64,24 @@ export default function TaskDrawer({ item, onClose, statuses }: TaskDrawerProps)
   };
 
   const setAssignee = (raw: string) => {
-    const value: TaskAssignee = raw === "You" ? "You" : raw === "Partner" ? "Partner" : null;
-    setItem((it) => ({ ...it, assignee: value }));
-    log("assignee", value === null ? "Unassigned" : `Assigned to ${value}`);
+    const value = raw || null;
+    setItem((it) => ({
+      ...it,
+      assigneeId: value,
+      assignee: value == null ? null : value === user?.id ? "You" : "Partner",
+    }));
   };
 
   const setStatus = (value: ItemStatus) => {
     setItem((it) => ({ ...it, status: value }));
-    log("status", `Status changed to ${value.replace(/_/g, " ")}`);
   };
 
   const setPriority = (value: TaskPriority) => setItem((it) => ({ ...it, priority: value || undefined }));
+
+  const assigneeOptions = [
+    { label: "Unassigned", value: "" },
+    ...members.map((m) => ({ label: m.id === user?.id ? `${m.name} (you)` : m.name, value: m.id })),
+  ];
 
   const deleteSubtask = (id: string) =>
     setItem((it) => ({ ...it, subtasks: (it.subtasks ?? []).filter((s) => s.id !== id) }));
@@ -121,16 +118,20 @@ export default function TaskDrawer({ item, onClose, statuses }: TaskDrawerProps)
       ...it,
       attachments: [...(it.attachments ?? []), { id: uid(), name: values.name, url: values.url, kind: "link", isImage: false }],
     }));
-    log("attachment", `Added ${values.name}`);
     setOpenAttachment(false);
   };
 
   const deleteComment = (id: string) => setItem((it) => ({ ...it, comments: (it.comments ?? []).filter((c) => c.id !== id) }));
 
-  const deleteTask = async () => {
+  const removeTask = async () => {
     if (!window.confirm(`Delete task ${item.taskId}?`)) return;
-    await (getSupabase()! as any).from("tasks").delete().eq("id", item.id);
-    onClose();
+    try {
+      await deleteTask(projectId, item.id);
+      onClose();
+    } catch (err) {
+      const message = err instanceof Error ? err.message : "Could not delete the task.";
+      toast.error(message);
+    }
   };
 
   useEffect(() => {
@@ -163,7 +164,7 @@ export default function TaskDrawer({ item, onClose, statuses }: TaskDrawerProps)
               onBlur={commitField("text")}
             />
             <p className="text-xs text-muted-foreground">
-              {item.dueDate ? `Due {formatDate(item.dueDate)} · ` : ""}{item.subtasks?.length ?? 0} subtasks
+              {item.dueDate ? `Due ${formatDate(item.dueDate)} · ` : ""}{item.subtasks?.length ?? 0} subtasks
             </p>
           </div>
 
@@ -179,7 +180,7 @@ export default function TaskDrawer({ item, onClose, statuses }: TaskDrawerProps)
           </section>
 
           <section aria-label="Task properties" className="grid gap-2 sm:grid-cols-2">
-            <LabeledSelect label="Assignee" value={item.assignee ?? ""} options={ASSIGNEE_OPTIONS} onChange={(e) => setAssignee((e.target as HTMLSelectElement).value)} />
+            <LabeledSelect label="Assignee" value={item.assigneeId ?? ""} options={assigneeOptions} onChange={(e) => setAssignee((e.target as HTMLSelectElement).value)} />
             <LabeledSelect label="Status" value={item.status} options={statuses.map((s) => ({ label: s, value: s }))} onChange={(e) => setStatus(e.target.value as ItemStatus)} />
             <LabeledInput label="Deadline" type="date" value={item.dueDate ?? ""} onBlur={commitField("dueDate")} />
             <LabeledSelect label="Priority" value={item.priority ?? ""} options={[{ label: "—", value: "" }, ...PRIORITY_OPTIONS.map((p) => ({ label: PRIORITY_LABEL[p], value: p }))]} onChange={(e) => setPriority((e.target as HTMLSelectElement).value as TaskPriority)} />
@@ -286,7 +287,6 @@ export default function TaskDrawer({ item, onClose, statuses }: TaskDrawerProps)
               <AddRow label="Add comment" submitLabel="Comment" fields={[{ name: "text", placeholder: "Write a comment", type: "textarea" }]} onAdd={(values) => {
                 if (!values.text.trim()) return;
                 setItem((it) => ({ ...it, comments: [...(it.comments ?? []), { id: uid(), author: ME, text: values.text.trim(), date: today() }] }));
-                log("comment", `Added a comment`);
                 setOpenComment(false);
               }} />
             )}
@@ -309,7 +309,7 @@ export default function TaskDrawer({ item, onClose, statuses }: TaskDrawerProps)
           </section>
         </div>
         <div className="border-t border-border p-3">
-          <button type="button" onClick={deleteTask} className="w-full rounded-md border border-burnt/30 px-3 py-2 text-sm font-medium text-burnt transition-colors hover:bg-burnt/50 focus:outline-none focus-visible:ring-2 focus-visible:ring-burnt">
+          <button type="button" onClick={removeTask} className="w-full rounded-md border border-burnt/30 px-3 py-2 text-sm font-medium text-burnt transition-colors hover:bg-burnt/50 focus:outline-none focus-visible:ring-2 focus-visible:ring-burnt">
             Delete task
           </button>
         </div>
