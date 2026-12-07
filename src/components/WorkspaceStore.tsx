@@ -22,6 +22,13 @@ export type DeployStatus = "Not started" | "Staging" | "Live";
 export type TaskAssignee = "You" | "Partner" | null;
 export type TaskPriority = "low" | "medium" | "high";
 
+export const PRIORITY_WEIGHT: Record<TaskPriority | "none", number> = {
+  high: 3,
+  medium: 2,
+  low: 1,
+  none: 0,
+};
+
 export interface Member {
   id: string;
   name: string;
@@ -338,7 +345,7 @@ export interface Store {
   addProject: (input: NewProjectInput) => Promise<string | null>;
   update: (id: string, fn: (p: Project) => Project) => void;
   updateTask: (projectId: string, taskId: string, updates: TaskUpdate) => Promise<void>;
-  createTask: (projectId: string, phase: PhaseKey, title: string, assigneeId?: string | null) => Promise<void>;
+  createTask: (projectId: string, phase: PhaseKey, title: string, assigneeId?: string | null, priority?: TaskPriority | null) => Promise<void>;
   deleteTask: (projectId: string, taskId: string) => Promise<void>;
   workingOn: string;
   setWorkingOn: (id: string) => void;
@@ -539,9 +546,9 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
       const phaseRow = phaseRows.find((x: any) => x.phase_key === ph.key);
       const phaseItems: Item[] = tasks
         .filter((t: any) => t.phase_id === phaseRow?.id)
-        // Deterministic ordering: sort_position first, then creation time and
-        // permanent task_id, so serial numbers are stable across reloads.
+        // Deterministic ordering: priority first (high > medium > low > none), then sort_position, then creation time, then permanent task_id
         .sort((a: any, b: any) =>
+          (PRIORITY_WEIGHT[b.priority ?? "none"] ?? 0) - (PRIORITY_WEIGHT[a.priority ?? "none"] ?? 0) ||
           (a.sort_position ?? 0) - (b.sort_position ?? 0) ||
           String(a.created_at ?? "").localeCompare(String(b.created_at ?? "")) ||
           String(a.task_id ?? "").localeCompare(String(b.task_id ?? "")),
@@ -819,6 +826,18 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
     const item = current?.phases ? Object.values(current.phases).flatMap((d) => d.items).find((i) => i.id === taskId) : undefined;
     if (!item) throw new Error("Task not found. Reload the page and try again.");
 
+    // Find which phase the task belongs to (for potential re-sorting)
+    let taskPhase: PhaseKey | null = null;
+    if (current) {
+      for (const ph of PHASES) {
+        if (current.phases[ph.key].items.some((i) => i.id === taskId)) {
+          taskPhase = ph.key;
+          break;
+        }
+      }
+    }
+    const priorityChanged = updates.priority !== undefined && updates.priority !== item.priority;
+
     const patch: Partial<Item> = {};
     if (updates.title !== undefined) patch.text = updates.title;
     if (updates.description !== undefined) patch.description = updates.description ?? undefined;
@@ -838,6 +857,19 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
     }
 
     patchTaskLocal(projectId, taskId, patch);
+
+    // If priority changed, immediately re-sort the phase items for instant UI feedback
+    if (priorityChanged && taskPhase) {
+      patchPhaseItemsLocal(projectId, taskPhase, (items) =>
+        [...items].sort(
+          (a, b) =>
+            (PRIORITY_WEIGHT[b.priority ?? "none"] ?? 0) - (PRIORITY_WEIGHT[a.priority ?? "none"] ?? 0) ||
+            (a.sortPosition ?? 0) - (b.sortPosition ?? 0) ||
+            String(a.created_at ?? "").localeCompare(String(b.created_at ?? "")) ||
+            String(a.taskId ?? "").localeCompare(String(b.taskId ?? "")),
+        ),
+      );
+    }
 
     const dbUpdates: any = { updated_at: new Date().toISOString() };
     if (updates.title !== undefined) dbUpdates.title = updates.title;
@@ -860,6 +892,10 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
 
     if (error || !data) {
       patchTaskLocal(projectId, taskId, rollback);
+      // Also rollback the re-sort by triggering a reload
+      if (priorityChanged && taskPhase) {
+        void loadProjects(true);
+      }
       const failure =
         error ??
         Object.assign(new Error("The task was not updated. It may have been removed, or you may not have access to this project."), {
@@ -870,9 +906,9 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
       console.error("updateTask failed", failure);
       throw failure;
     }
-  }, [patchTaskLocal, user]);
+  }, [patchTaskLocal, patchPhaseItemsLocal, user, loadProjects]);
 
-  const createTask = useCallback(async (projectId: string, phase: PhaseKey, title: string, assigneeId: string | null = null) => {
+  const createTask = useCallback(async (projectId: string, phase: PhaseKey, title: string, assigneeId: string | null = null, priority: TaskPriority | null = null) => {
     if (!user) throw new Error("You must be signed in to add a task.");
     const trimmed = title.trim();
     if (!trimmed) throw new Error("Task title is empty.");
@@ -892,6 +928,7 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
       status: "pending",
       assignee: assigneeId == null ? null : assigneeId === user.id ? "You" : "Partner",
       assigneeId,
+      priority,
       sortPosition,
       subtasks: [],
       attachments: [],
@@ -912,6 +949,7 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
             title: trimmed,
             status: "pending",
             assignee_id: assigneeId,
+            priority: priority || null,
             sort_position: sortPosition,
             created_by: user.id,
           })

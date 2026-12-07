@@ -1,8 +1,8 @@
 import { useMemo, useState } from "react";
-import { Filter } from "lucide-react";
+import { Filter, Flag } from "lucide-react";
 import TaskDrawer from "./TaskDrawer";
 import { Avatar } from "./Avatar";
-import { CONFIG, formatDate, type Item, type PhaseKey, type Project } from "./WorkspaceStore";
+import { CONFIG, formatDate, type Item, type PhaseKey, type Project, type TaskPriority } from "./WorkspaceStore";
 
 export default function TaskListView({
   project,
@@ -108,11 +108,21 @@ export default function TaskListView({
                 </td>
                 <td className="py-2.5 pr-2 text-xs">
                   {item.priority ? (
-                    <span className={`text-[10px] font-medium border rounded-md px-1.5 py-0.5 ${
-                      item.priority === "high" ? "text-burnt border-burnt/30" : item.priority === "medium" ? "text-ochre border-ochre/30" : "text-muted-foreground/60 border-muted-foreground/30"
-                    }`}>{item.priority}</span>
+                    <span className="flex items-center gap-1 text-[10px] font-medium">
+                      <Flag className={`h-3 w-3 ${
+                        item.priority === "high" ? "text-burnt" :
+                        item.priority === "medium" ? "text-ochre" :
+                        "text-muted-foreground"
+                      }`} aria-hidden="true" />
+                      <span className={item.priority === "high" ? "text-burnt" : item.priority === "medium" ? "text-ochre" : "text-muted-foreground/60"}>
+                        {item.priority}
+                      </span>
+                    </span>
                   ) : (
-                    <span className="text-[10px] text-muted-foreground">—</span>
+                    <span className="flex items-center gap-1 text-[10px] text-muted-foreground">
+                      <Flag className="h-3 w-3 text-muted-foreground/40" aria-hidden="true" />
+                      Not set
+                    </span>
                   )}
                 </td>
                 <td className="py-2.5 text-xs">
